@@ -72,4 +72,10 @@ echo "Syncing to ${APPLICATIONS_DIR}/GeminiFlow.app..."
 rm -rf "${APPLICATIONS_DIR}/GeminiFlow.app"
 cp -R "${APP_BUNDLE}" "${APPLICATIONS_DIR}/GeminiFlow.app"
 
+# Remove the intermediate bundle once the installed copy is in place. Two bundles with the same identifier let macOS open
+# the wrong one (21 Nov 2026: after a system update it picked a stale copy that could not run).
+if [ -x "${APPLICATIONS_DIR}/GeminiFlow.app/Contents/MacOS/GeminiFlow" ] && [ "${APP_BUNDLE}" != "${APPLICATIONS_DIR}/GeminiFlow.app" ]; then
+    rm -rf "${APP_BUNDLE}"
+fi
+
 echo "GeminiFlow build complete!"

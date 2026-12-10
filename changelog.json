@@ -3,6 +3,20 @@
   "product": "GeminiFlow",
   "entries": [
     {
+      "cycle": 134,
+      "scope": "engine",
+      "timestamp": "10 Dec · 11:20",
+      "title": "Stops invented text on silent presses, improves Custom Words accuracy, and keeps verb 'like'",
+      "highlights": [
+        "When both recognizers listen to a press and hear no speech, GeminiFlow now ends as 'No speech detected' right away instead of asking the backup model to guess from room noise (quiet whispers are still rescued).",
+        "Also drops stray one-word backup answers from long background recordings and non-Latin script answers when both recognizers heard nothing.",
+        "Long Custom Words (8 or more letters) are no longer sent as cloud decoder hints so they cannot override unrelated speech; their exact spelling is applied locally instead.",
+        "Short all-caps consonant-only Custom Words (2 to 5 letters, such as SDK or QPS) are capitalized when standing alone, while leaving ordinary words, units, addresses, paths, and identifiers untouched.",
+        "Keeps the verb 'like' in sentences such as 'I would actually like you to start' and 'I also like what you built', while still removing clause-initial filler 'like'.",
+        "build.sh now removes the temporary repo bundle once the installed app is copied into ~/Applications so macOS never launches a stale copy."
+      ]
+    },
+    {
       "cycle": 133,
       "scope": "mac",
       "timestamp": "19 Nov \u00b7 12:30",

@@ -69,6 +69,7 @@ static NSArray<NSDictionary *> *GFBuiltInChangelogEntries(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         entries = @[
+            @{@"cycle": @(134), @"scope": @"engine", @"timestamp": @"10 Dec \u00B7 11:20", @"title": @"Stops invented text on silent presses, improves Custom Words accuracy, and keeps verb 'like'", @"highlights": @[@"When both recognizers listen to a press and hear no speech, GeminiFlow now ends as 'No speech detected' right away instead of asking the backup model to guess from room noise (quiet whispers are still rescued).", @"Also drops stray one-word backup answers from long background recordings and non-Latin script answers when both recognizers heard nothing.", @"Long Custom Words (8 or more letters) are no longer sent as cloud decoder hints so they cannot override unrelated speech; their exact spelling is applied locally instead.", @"Short all-caps consonant-only Custom Words (2 to 5 letters, such as SDK or QPS) are capitalized when standing alone, while leaving ordinary words, units, addresses, paths, and identifiers untouched.", @"Keeps the verb 'like' in sentences such as 'I would actually like you to start' and 'I also like what you built', while still removing clause-initial filler 'like'.", @"build.sh now removes the temporary repo bundle once the installed app is copied into ~/Applications so macOS never launches a stale copy."]},
             @{@"cycle": @(133), @"scope": @"mac", @"timestamp": @"19 Nov \u00B7 12:30", @"title": @"A quiet amber dot when your Gemini API key reaches its limit, and notices that fit the pill", @"highlights": @[@"When Google reports that your key has reached its limit and a dictation falls back to on-device text, the pill briefly shows 'On-device \u00b7 API limit' with a small amber dot. Your text is still pasted.", @"While the limit applies, the menu bar icon carries a small amber dot and the first line of the menu reads 'On-device for now \u00b7 API limit reached'. Every other menu item stays as it was.", @"The Gemini API Key dialog starts with one sentence saying the key has reached its limit.", @"The sign clears by itself the next time Gemini answers, or when you save or remove a key. A busy Google server does not trigger it, and a limit is no longer mistaken for a rejected key.", @"The pill now grows to fit a longer notice instead of cutting it off. The notice shown when you switch apps before the text arrives now reads 'Copied \u00b7 paste with \u2318V'."]},
             @{@"cycle": @(132), @"scope": @"engine", @"timestamp": @"18 Nov \u00B7 16:20", @"title": @"Instant delivery again: the second listen no longer holds up your text", @"highlights": @[@"Delivers your text as soon as the fast result is ready. The extra second listen for whispered or mumbled speech is switched off for now: in real use it did not answer within its one second limit, so it only added a delay.", @"Judges whispering on the whole dictation, so a quiet first syllable or a soft last word no longer marks normal speech as a whisper, and the waveform shows your real volume instead of the boosted one."]},
             @{@"cycle": @(131), @"scope": @"engine", @"timestamp": @"18 Nov \u00B7 15:30", @"title": @"Keeps keys and passwords out of the context used for whispered or unclear speech", @"highlights": @[@"Removes anything shaped like a key, token, link, email address, file path, long number, or NAME=value setting from the short text before your cursor before it is used as context, and uses none of that text when it mentions a password, API key, token, or one-time code.", @"Does not read the text before your cursor at all in password managers, authenticator apps, terminals, messaging apps, database and API tools, or in windows whose title points to a sign-in, payment, or secrets page.", @"Does not pass along the name of the app you are in when it is one of those apps, and never offers to remember a word that looks like a key."]},
@@ -2989,6 +2990,8 @@ static NSBitmapImageRep *GFRenderHUDView(FloatingHUDView *view, CGFloat scale, B
 @property (nonatomic, assign) BOOL earlyResolved;            // the late REST outcome was handled
 // Whisper & Mumble Accuracy Upgrade (Cycle 130): acoustic whisper telemetry + transient RAM-only context
 @property (nonatomic, assign) BOOL whisperOrLowSNRBoosted;
+// Cycle 134: Live closed the final turn with no transcript and no earlier turn had text (distinct from a lost socket).
+@property (nonatomic, assign) BOOL liveClosedEmptyFinalTurn;
 @property (nonatomic, assign) double maxAppliedGain;
 @property (nonatomic, copy) NSString *transientApiKey;
 @property (nonatomic, copy) NSString *transientAppName;
@@ -3641,6 +3644,109 @@ static BOOL GFIsOverBiasProneLiveCustomTerm(NSString *term) {
     return GFIsOverBiasProneLiveInitialism(term) || GFIsOverBiasProneLiveSonorantGeminateName(term);
 }
 
+// Cycle 134: Long Custom Words (8+ ASCII letters) are held back from Live cloud hints so a multi-piece vocabulary boost
+// never overrides unrelated speech. They still reach the on-device recognizer, consensus, REST prompt, and local polish,
+// where GFApplyLongCustomTermSpelling restores the exact spelling.
+static const NSUInteger kGFLiveHintMaxLetters = 7;
+static BOOL GFCustomTermNeedsNoLiveHint(NSString *term) {
+    if (![term isKindOfClass:[NSString class]]) return NO;
+    NSUInteger letters = 0;
+    for (NSUInteger i = 0, n = term.length; i < n; i++) {
+        unichar c = [term characterAtIndex:i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) letters++;
+        else if (!(c == ' ' || (c >= '0' && c <= '9') || c == '\'' || c == 0x2019 || c == '-' || c == '.' || c == '&')) return NO;
+    }
+    return letters > kGFLiveHintMaxLetters;
+}
+// Cycle 134: A Custom Word of 2 to 5 capital consonants (no A, E, I, O, U, Y) is an initialism whose lower-case form is
+// not an ordinary word, so it is written in capitals when standing alone. Units and titles ("ms", "kg", "dr"), addresses,
+// paths ("site.com/tv"), snake_case identifiers, and longer words are untouched.
+static void GFApplyShortInitialismCapitals(NSMutableString *str, NSArray<NSString *> *vocab) {
+    if (str.length < 2 || vocab.count == 0) return;
+    static NSSet<NSString *> *unitsAndTitles;
+    static dispatch_once_t onceUnits;
+    dispatch_once(&onceUnits, ^{
+        unitsAndTitles = [NSSet setWithArray:@[@"mr", @"mrs", @"ms", @"dr", @"st", @"vs", @"pm", @"ft", @"lb", @"lbs", @"kg", @"km", @"cm",
+                                               @"mm", @"ml", @"hr", @"hrs", @"pt", @"sq", @"rd", @"nd", @"th", @"jr", @"sr"]];
+    });
+    NSString *low = nil;
+    for (NSString *term in vocab) {
+        NSUInteger n = term.length;
+        if (n < 2 || n > 5) continue;
+        BOOL initialism = YES;
+        for (NSUInteger i = 0; i < n && initialism; i++) {
+            unichar c = [term characterAtIndex:i];
+            initialism = (c >= 'A' && c <= 'Z') && c != 'A' && c != 'E' && c != 'I' && c != 'O' && c != 'U' && c != 'Y';
+        }
+        if (!initialism) continue;
+        NSString *termLow = term.lowercaseString;
+        if ([unitsAndTitles containsObject:termLow]) continue;
+        if (!low) low = str.lowercaseString;
+        if ([low rangeOfString:termLow].location == NSNotFound) continue;
+        NSRegularExpression *re = GFCompiledRegex([NSString stringWithFormat:@"(?<![\\p{L}\\p{N}'\u2019.@/_-])(?i:%@)(?![\\p{L}\\p{N}@_-])(?![./][\\p{L}\\p{N}])", term], 0);
+        if (re) [re replaceMatchesInString:str options:0 range:NSMakeRange(0, str.length) withTemplate:term];
+    }
+}
+// Cycle 134: Restores exact spelling for long Custom Words held back from Live hints (any casing, plus a single split or
+// hyphenated break with at least 3 letters on each side). Whole words only, longest term first, never inside an address.
+static const NSUInteger kGFLongTermSplitMaxLetters = 40;
+static void GFApplyLongCustomTermSpelling(NSMutableString *str, NSArray<NSString *> *vocab) {
+    if (str.length < kGFLiveHintMaxLetters + 1 || vocab.count == 0) return;
+    NSString *low = nil;
+    NSMutableArray<NSString *> *terms = nil;
+    for (NSString *term in vocab) {
+        if (!GFCustomTermNeedsNoLiveHint(term)) continue;
+        if (!low) low = [str.lowercaseString stringByReplacingOccurrencesOfString:@"\u2019" withString:@"'"];
+        NSString *termLow = [term.lowercaseString stringByReplacingOccurrencesOfString:@"\u2019" withString:@"'"];
+        NSRange firstSpace = [termLow rangeOfString:@" "];
+        NSUInteger headLen = MIN((NSUInteger)3, firstSpace.location == NSNotFound ? termLow.length : firstSpace.location);
+        if (headLen > 0 && [low rangeOfString:[termLow substringToIndex:headLen]].location == NSNotFound) continue;
+        if (!terms) terms = [NSMutableArray array];
+        [terms addObject:term];
+    }
+    if (terms.count == 0) return;
+    [terms sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return a.length == b.length ? NSOrderedSame : (a.length > b.length ? NSOrderedAscending : NSOrderedDescending);
+    }];
+    NSMutableArray<NSString *> *groups = [NSMutableArray arrayWithCapacity:terms.count];
+    for (NSString *term in terms) {
+        BOOL lettersOnly = YES;
+        for (NSUInteger i = 0, n = term.length; i < n && lettersOnly; i++) {
+            unichar c = [term characterAtIndex:i];
+            lettersOnly = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        }
+        NSMutableArray<NSString *> *alternatives = [NSMutableArray array];
+        if (lettersOnly) {
+            [alternatives addObject:term];
+            if (term.length <= kGFLongTermSplitMaxLetters)
+                for (NSUInteger cut = 3; cut + 3 <= term.length; cut++)
+                    [alternatives addObject:[NSString stringWithFormat:@"%@[ -]%@", [term substringToIndex:cut], [term substringFromIndex:cut]]];
+        } else {
+            NSMutableArray<NSString *> *words = [NSMutableArray array];
+            for (NSString *word in [term componentsSeparatedByString:@" "]) {
+                if (word.length == 0) continue;
+                NSString *escaped = [NSRegularExpression escapedPatternForString:word];
+                escaped = [escaped stringByReplacingOccurrencesOfString:@"\u2019" withString:@"'"];
+                [words addObject:[escaped stringByReplacingOccurrencesOfString:@"'" withString:@"['\\u2019]"]];
+            }
+            [alternatives addObject:words.count > 0 ? [words componentsJoinedByString:@"\\s+"] : @"(?!)"];
+        }
+        [groups addObject:[NSString stringWithFormat:@"(%@)", [alternatives componentsJoinedByString:@"|"]]];
+    }
+    NSString *pattern = [NSString stringWithFormat:@"(?<![\\p{L}\\p{M}\\p{N}_@./])(?<![\\p{L}\\p{M}\\p{N}][-\\u2010\\u2011])(?:%@)"
+                                                   @"(?![\\p{L}\\p{M}\\p{N}_@])(?![-\\u2010\\u2011][\\p{L}\\p{N}])(?![./][\\p{L}\\p{N}])",
+                         [groups componentsJoinedByString:@"|"]];
+    NSRegularExpression *re = GFCompiledRegex(pattern, NSRegularExpressionCaseInsensitive);
+    if (!re) return;
+    NSArray<NSTextCheckingResult *> *matches = [re matchesInString:str options:0 range:NSMakeRange(0, str.length)];
+    for (NSTextCheckingResult *m in matches.reverseObjectEnumerator) {
+        for (NSUInteger i = 0; i < terms.count; i++) {
+            if ([m rangeAtIndex:i + 1].location == NSNotFound) continue;
+            if (![[str substringWithRange:m.range] isEqualToString:terms[i]]) [str replaceCharactersInRange:m.range withString:terms[i]];
+            break;
+        }
+    }
+}
 static void GFApplyCustomInitialismSpelledFusion(NSMutableString *str, NSArray<NSString *> *vocab) {
     if (str.length < 3 || vocab.count == 0) return;
     NSSet<NSString *> *commonPrefixBlock = GFCommonInitialismPrefixBlock();
@@ -5297,6 +5403,61 @@ static GFRestPlausibility GFRestOutputPlausibility(NSString *text, NSUInteger ch
     if (GFHasZeroTimestampPrefix(text)) return GFRestImplausibleTimestamp;
     if (text.length > charBudget) return GFRestImplausibleLength;
     return GFRestPlausible;
+}
+// Cycle 134: When neither recognizer heard a word across seconds of loud background sound, a tiny stray REST reply is
+// picked out of ambient noise rather than speech.
+static const double kRestSparseMinEvidenceSeconds = 6.0;
+static const double kRestSparseCharsPerEvidenceSecond = 2.0;
+static BOOL GFRestAnswerTooSparse(NSString *text, double evidenceSeconds) {
+    if (evidenceSeconds < kRestSparseMinEvidenceSeconds) return NO;
+    NSUInteger chars = 0;
+    NSCharacterSet *alnum = [NSCharacterSet alphanumericCharacterSet];
+    for (NSUInteger i = 0; i < text.length; i++) {
+        if ([alnum characterIsMember:[text characterAtIndex:i]]) chars++;
+    }
+    if (chars == 0) return NO;
+    return (double)chars < kRestSparseCharsPerEvidenceSecond * evidenceSeconds;
+}
+// Cycle 134: When Live closed the final turn empty and on-device explicitly reported no speech, only a quiet whisper-like
+// recording is rescued by REST; normal background or silence ends as "No speech detected".
+static BOOL GFBothRecognizersHeardNothingAndNotWhisper(BOOL liveClosedEmptyFinalTurn, NSUInteger liveSegments,
+                                                       BOOL onDeviceSaidNoSpeech, NSUInteger onDeviceChars, BOOL whisperLike) {
+    return liveClosedEmptyFinalTurn && liveSegments == 0 && onDeviceSaidNoSpeech && onDeviceChars == 0 && !whisperLike;
+}
+static const double kGFWhisperRescueMaxPeakRMS = 1200.0;
+static BOOL GFWhisperVerdictCountsWhenBothSilent(BOOL whisperLike, double peakRMS) {
+    return whisperLike && peakRMS <= kGFWhisperRescueMaxPeakRMS;
+}
+static BOOL GFTextHasLetterOrDigit(NSString *text) {
+    NSCharacterSet *alnum = [NSCharacterSet alphanumericCharacterSet];
+    for (NSUInteger i = 0; i < text.length; i++) {
+        if ([alnum characterIsMember:[text characterAtIndex:i]]) return YES;
+    }
+    return NO;
+}
+static BOOL GFIsLatinLetterUnit(unichar c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= 0x00C0 && c <= 0x024F && c != 0x00D7 && c != 0x00F7)
+        || (c >= 0x1E00 && c <= 0x1EFF);
+}
+static BOOL GFRestAnswerInUnexpectedScript(NSString *text, BOOL recognizerLanguageIsLatin) {
+    if (!recognizerLanguageIsLatin || text.length == 0) return NO;
+    NSCharacterSet *letters = [NSCharacterSet letterCharacterSet];
+    BOOL anyLetter = NO;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (GFIsLatinLetterUnit(c)) return NO;
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < text.length) {
+            unichar lo = [text characterAtIndex:i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                UTF32Char full = 0x10000 + (((UTF32Char)c - 0xD800) << 10) + ((UTF32Char)lo - 0xDC00);
+                if ([letters longCharacterIsMember:full]) anyLetter = YES;
+                i++;
+                continue;
+            }
+        }
+        if ([letters characterIsMember:c]) anyLetter = YES;
+    }
+    return anyLetter;
 }
 static const char *GFRestPlausibilityName(GFRestPlausibility p) {
     if (p == GFRestPlausible) return "kept";
@@ -8359,7 +8520,7 @@ static NSUInteger GFSafeAlignedLiveByteOffset(NSUInteger requestedOffset, NSUInt
     if (rawList.count == 0) return @[];
     NSMutableArray<NSString *> *list = nil;
     for (NSUInteger i = 0, n = rawList.count; i < n; i++) {
-        if (GFIsOverBiasProneLiveCustomTerm(rawList[i])) {
+        if (GFIsOverBiasProneLiveCustomTerm(rawList[i]) || GFCustomTermNeedsNoLiveHint(rawList[i])) {
             if (!list) list = [[rawList subarrayWithRange:NSMakeRange(0, i)] mutableCopy];
         } else if (list) {
             [list addObject:rawList[i]];
@@ -9196,11 +9357,21 @@ static NSUInteger GFSafeAlignedLiveByteOffset(NSUInteger requestedOffset, NSUInt
     }
     BOOL noLoud = GFNoLoudSpeech(ev.peakRMS, ev.evidenceSeconds);
     BOOL noSpeech = GFNoSpeechVerdict(YES, self.liveSegments.count, self.onDeviceReportedNoSpeech, chars, ev.loudSeconds, noLoud);
-    GFLog(@"No-speech check: live_empty=1 ondevice_no_speech=%d ondevice_chars=%lu ondevice_done=%d loud=%.2fs (max RMS %.0f) "
-          @"evidence=%.2fs above RMS %.0f (noise RMS %.0f) no_loud_speech=%d -> %@", self.onDeviceReportedNoSpeech,
-          (unsigned long)chars, onDeviceDone, ev.loudSeconds, ev.peakRMS, ev.evidenceSeconds, ev.thresholdRMS, ev.noiseRMS, noLoud,
-          noSpeech ? @"no speech, skipping REST" : @"speech possible, using REST");
-    if (!noSpeech) { [self liveFailedWithReason:reason session:sid]; return; }
+    GFDictation *heard = self.activeDictation;
+    heard.liveClosedEmptyFinalTurn = YES;
+    BOOL whisperLike = heard.whisperOrLowSNRBoosted;
+    BOOL whisperCounts = GFWhisperVerdictCountsWhenBothSilent(whisperLike, ev.peakRMS);
+    BOOL bothSilent = !noSpeech && GFBothRecognizersHeardNothingAndNotWhisper(YES, self.liveSegments.count, self.onDeviceReportedNoSpeech,
+                                                                              chars, whisperCounts);
+    if (!self.unitTestMode) {
+        GFLog(@"No-speech check: live_empty=1 ondevice_no_speech=%d ondevice_chars=%lu ondevice_done=%d loud=%.2fs (max RMS %.0f) "
+              @"evidence=%.2fs above RMS %.0f (noise RMS %.0f) no_loud_speech=%d whisper=%d -> %@", self.onDeviceReportedNoSpeech,
+              (unsigned long)chars, onDeviceDone, ev.loudSeconds, ev.peakRMS, ev.evidenceSeconds, ev.thresholdRMS, ev.noiseRMS, noLoud,
+              whisperLike, noSpeech ? @"no speech, skipping REST"
+                                    : (bothSilent ? @"no speech, skipping REST (both recognizers heard nothing, no quiet whisper)"
+                                                  : @"speech possible, using REST"));
+    }
+    if (!noSpeech && !bothSilent) { [self liveFailedWithReason:reason session:sid]; return; }
     self.hasCompletedGeminiTurn = YES;
     GFLog(@"Live: no speech in %.2fs after release (%@)", [NSDate timeIntervalSinceReferenceDate] - self.liveReleaseTime, reason);
     [self closeLiveWebSocket];
@@ -10291,6 +10462,37 @@ static NSString *GFJoinLiveSegmentsDeduplicatingSeam(NSArray<NSString *> *segmen
     NSData *pcm = [self pcmForDictation:d];
     GFSpeechEvidence ev = GFMeasureSpeechEvidence((const int16_t *)pcm.bytes, pcm.length / 2);
     BOOL noLoud = GFNoLoudSpeech(ev.peakRMS, ev.evidenceSeconds);
+    if (GFBothRecognizersHeardNothingAndNotWhisper(d.liveClosedEmptyFinalTurn, segs, odNoSpeech, odChars,
+                                                   GFWhisperVerdictCountsWhenBothSilent(d.whisperOrLowSNRBoosted, ev.peakRMS))
+        && GFTextHasLetterOrDigit(text)) {
+        if (!self.unitTestMode) {
+            GFLog(@"REST plausibility (dictation #%lu): Live closed empty, ondevice_no_speech=1, ondevice_chars=0, whisper=%d, max RMS %.0f; "
+                  @"%lu chars -> rejected (both recognizers heard nothing, no quiet whisper), no speech",
+                  (unsigned long)d.serial, d.whisperOrLowSNRBoosted, ev.peakRMS, (unsigned long)text.length);
+        }
+        return NO;
+    }
+    if (odNoSpeech && odChars == 0) {
+        NSLocale *recLocale = self.speechRecognizer.locale ?: [NSLocale localeWithLocaleIdentifier:@"en-US"];
+        NSCharacterSet *exemplar = [recLocale objectForKey:NSLocaleExemplarCharacterSet];
+        BOOL latinLanguage = (exemplar == nil) || [exemplar characterIsMember:'a'];
+        if (GFRestAnswerInUnexpectedScript(text, latinLanguage)) {
+            if (!self.unitTestMode) {
+                GFLog(@"REST plausibility (dictation #%lu): Live no text, ondevice_no_speech=1, ondevice_chars=0; %lu chars "
+                      @"with no letter of the recognizer language's script -> rejected (unexpected script), no speech",
+                      (unsigned long)d.serial, (unsigned long)text.length);
+            }
+            return NO;
+        }
+    }
+    if (odNoSpeech && odChars == 0 && GFRestAnswerTooSparse(text, ev.evidenceSeconds)) {
+        if (!self.unitTestMode) {
+            GFLog(@"REST plausibility (dictation #%lu): Live no text, ondevice_no_speech=1, ondevice_chars=0; %lu chars for %.2fs of loud "
+                  @"evidence (max RMS %.0f) -> rejected (too little for the audio), no speech",
+                  (unsigned long)d.serial, (unsigned long)text.length, ev.evidenceSeconds, ev.peakRMS);
+        }
+        return NO;
+    }
     if (!GFRestShouldCheckPlausibility(segs, odNoSpeech, odChars, noLoud)) return YES;
     NSUInteger budget = GFRestCharBudget(noLoud, ev.evidenceSeconds, ev.loudSeconds);
     GFRestPlausibility verdict = GFRestOutputPlausibility(text, budget);
@@ -13499,6 +13701,8 @@ static void GFUpgradeTerminalQuestionPunctuationIfNeeded(NSMutableString *result
     NSArray<NSDictionary<NSString *, NSString *> *> *userPairs = [self userReplacementPairs];
     NSUInteger userReplaced = GFApplyUserReplacements(str, userPairs);
     GFApplyCustomInitialismSpelledFusion(str, [self customVocabularyForDictation]);
+    GFApplyLongCustomTermSpelling(str, [self customVocabularyForDictation]);
+    GFApplyShortInitialismCapitals(str, [self customVocabularyForDictation]);
     if (userPairs.count > 0 && !self.unitTestMode && !gGFRunningUnitTests) // counts only: the words are people's names
         GFLog(@"Custom words: %lu pair(s), %lu replacement(s) applied to this text", (unsigned long)userPairs.count, (unsigned long)userReplaced);
 
@@ -13560,8 +13764,12 @@ static void GFUpgradeTerminalQuestionPunctuationIfNeeded(NSMutableString *result
 
         // 6e. After conjunctions, subordinators, and discourse particles ("and like", "so like", "because like", "if like", "when like")
         replaceRegex(str, @"\\b(and|so|but|or|because|if|when|while|since|although|though|unless|until|once|whether|then|also|plus|well|actually|basically|literally|honestly|seriously|anyway|meanwhile|besides|instead)\\s+like,\\s*", @"$1 ", NSRegularExpressionCaseInsensitive);
-        replaceRegex(str, @"\\b(and|so|but|or|because|if|when|while|since|although|though|unless|until|once|whether|then|also|plus|well|actually|basically|literally|honestly|seriously|anyway|meanwhile|besides|instead)\\s+like\\s+(?=(i|i'm|i'll|i've|i'd|we|we're|we'll|we've|you|you're|you'll|they|they're|he|he's|she|she's|it's|it\\s+(?:is|was|will|would|could|should|can|has|had|seems|looks|feels|works|makes|takes)|that's|there|there's|what|how|why|where|who|if|when|just|really|very|totally|honestly|super|maybe|probably|definitely|everyone|everybody|someone|somebody|nobody|anyone|anybody)\\b)", @"$1 ", NSRegularExpressionCaseInsensitive);
-        replaceRegex(str, @"\\b(so|because|if|when|while|since|although|though|unless|until|once|whether|then|well|actually|basically|literally|honestly|seriously|anyway|meanwhile|besides|instead)\\s+like\\s+(?=(the|a|an|my|your|our|their|his|her|this|that|these|those|some|any|every|no|\\d+)\\b)", @"$1 ", NSRegularExpressionCaseInsensitive);
+        replaceRegex(str, @"\\b(and|so|but|or|because|if|when|while|since|although|though|unless|until|once|whether|then|plus|well|anyway|meanwhile|besides|instead)\\s+like\\s+(?=(i|i'm|i'll|i've|i'd|we|we're|we'll|we've|you|you're|you'll|they|they're|he|he's|she|she's|it's|it\\s+(?:is|was|will|would|could|should|can|has|had|seems|looks|feels|works|makes|takes)|that's|there|there's|what|how|why|where|who|if|when|just|really|very|totally|honestly|super|maybe|probably|definitely|everyone|everybody|someone|somebody|nobody|anyone|anybody)\\b)", @"$1 ", NSRegularExpressionCaseInsensitive);
+        // Cycle 134: after actually / basically / literally / honestly / seriously / also, "like" is filler only when the
+        // adverb opens its clause ("So actually like you can click it"), keeping the verb ("I'd actually like you to start").
+        replaceRegex(str, @"((?:^|[.?!,;:]\\s+|\\b(?:and|but|so|because|or|then|well)\\s+))(actually|basically|literally|honestly|seriously|also)\\s+like\\s+(?=(i|i'm|i'll|i've|i'd|we|we're|we'll|we've|you|you're|you'll|they|they're|he|he's|she|she's|it's|it\\s+(?:is|was|will|would|could|should|can|has|had|seems|looks|feels|works|makes|takes)|that's|there|there's|what|how|why|where|who|if|when|just|really|very|totally|honestly|super|maybe|probably|definitely|everyone|everybody|someone|somebody|nobody|anyone|anybody)\\b)", @"$1$2 ", NSRegularExpressionCaseInsensitive);
+        replaceRegex(str, @"\\b(so|because|if|when|while|since|although|though|unless|until|once|whether|then|well|anyway|meanwhile|besides|instead)\\s+like\\s+(?=(the|a|an|my|your|our|their|his|her|this|that|these|those|some|any|every|no|\\d+)\\b)", @"$1 ", NSRegularExpressionCaseInsensitive);
+        replaceRegex(str, @"((?:^|[.?!,;:]\\s+|\\b(?:and|but|so|because|or|then|well)\\s+))(actually|basically|literally|honestly|seriously)\\s+like\\s+(?=(the|a|an|my|your|our|their|his|her|this|that|these|those|some|any|every|no|\\d+)\\b)", @"$1$2 ", NSRegularExpressionCaseInsensitive);
 
         // 6f. After "to be" forms before adverbs, qualifiers, prepositions, progressive -ing verbs, or numbers/quantities
         replaceRegex(str, @"\\b(am|is|are|was|were|be|been|i'm|it's|that's|there's|we're|they're|you're|he's|she's)\\s+like[,]?\\s+(?=(really|super|very|so|totally|just|honestly|pretty|quite|always|completely|absolutely|almost|already|about|around|still|even|definitely|probably|maybe|kinda|sorta|way|too|in|on|at|for|with|from|by|into|onto|over|under|after|before|between|through|without|within|near|behind|out|up|down|off|away|going|trying|working|looking|waiting|thinking|talking|walking|running|coming|getting|making|doing|saying|asking|telling|calling|texting|sending|checking|watching|reading|writing|sitting|standing|staying|living|moving|starting|stopping|leaving|taking|giving|having|using|playing|buying|paying|eating|drinking|sleeping|driving|flying|meeting|planning|hoping|wondering|feeling|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|hundred|thousand|half|a\\s+(?:lot|bunch|couple|few|little|bit|ton|handful)|no\\s+one|nobody|nothing|nowhere|\\d+|[\\$\\u20AC\\u00A3\\u00A5]\\d+)\\b)", @"$1 ", NSRegularExpressionCaseInsensitive);
@@ -20492,6 +20700,64 @@ static BOOL GFShouldDeferSupersededWAVFallback(BOOL isSuperseded, BOOL isRecordi
                        c133_5 ? "PASS" : "FAIL", detachedOk, supersededOk);
             }
         }
+            // Cycle 134: silent/background REST guards, long Custom Word holdback + local spelling, short consonant-only
+            // initialisms in capitals, and keeping verb "like" after actually/basically/honestly/also (100% synthetic).
+            {
+                BOOL spOk = GFRestAnswerTooSparse(@"Hello.", 8.0) && !GFRestAnswerTooSparse(@"Hello.", 4.0) &&
+                            !GFRestAnswerTooSparse(@"This is a full sentence with enough characters.", 8.0) && !GFRestAnswerTooSparse(@".", 10.0);
+                BOOL bsOk = GFBothRecognizersHeardNothingAndNotWhisper(YES, 0, YES, 0, NO) &&
+                            !GFBothRecognizersHeardNothingAndNotWhisper(YES, 0, YES, 0, YES) &&
+                            !GFBothRecognizersHeardNothingAndNotWhisper(NO, 0, YES, 0, NO) &&
+                            !GFBothRecognizersHeardNothingAndNotWhisper(YES, 1, YES, 0, NO) &&
+                            !GFBothRecognizersHeardNothingAndNotWhisper(YES, 0, NO, 0, NO) &&
+                            !GFBothRecognizersHeardNothingAndNotWhisper(YES, 0, YES, 4, NO);
+                BOOL whOk = GFWhisperVerdictCountsWhenBothSilent(YES, 640.0) && GFWhisperVerdictCountsWhenBothSilent(YES, 1200.0) &&
+                            !GFWhisperVerdictCountsWhenBothSilent(YES, 1201.0) && !GFWhisperVerdictCountsWhenBothSilent(NO, 200.0);
+                BOOL scOk = GFRestAnswerInUnexpectedScript(@"\u0645\u0631\u062d\u0628\u0627", YES) &&
+                            GFRestAnswerInUnexpectedScript(@"\u3053\u3093\u306b\u3061\u306f", YES) &&
+                            !GFRestAnswerInUnexpectedScript(@"Hello world", YES) &&
+                            !GFRestAnswerInUnexpectedScript(@"Hello \u4e16\u754c", YES) &&
+                            !GFRestAnswerInUnexpectedScript(@".", YES) &&
+                            !GFRestAnswerInUnexpectedScript(@"\u3053\u3093\u306b\u3061\u306f", NO);
+                BOOL c134_1 = spOk && bsOk && whOk && scOk;
+                if (c134_1) passed++; else failed++;
+                printf("%s: Cycle 134 silent/background REST guards: sparse, both-silent, quiet-whisper ceiling, unexpected script (%d%d%d%d)\n",
+                       c134_1 ? "PASS" : "FAIL", spOk, bsOk, whOk, scOk);
+
+                BOOL hOk = GFCustomTermNeedsNoLiveHint(@"Brightwave") && GFCustomTermNeedsNoLiveHint(@"North Star") &&
+                           !GFCustomTermNeedsNoLiveHint(@"Siobhan") && !GFCustomTermNeedsNoLiveHint(@"Zyphra") &&
+                           !GFCustomTermNeedsNoLiveHint(nil) && !GFCustomTermNeedsNoLiveHint(@"Caf\u00e9Menu");
+                NSMutableString *ls = [@"Send bright wave and Bright-wave to mail@brightwave.com and brightwave.io plus brightwaves." mutableCopy];
+                GFApplyLongCustomTermSpelling(ls, @[@"Brightwave"]);
+                BOOL lsOk = [ls isEqualToString:@"Send Brightwave and Brightwave to mail@brightwave.com and brightwave.io plus brightwaves."];
+                NSMutableString *ic = [@"Send zkt and qx, not my or sync or ms or dr, not x@zkt.io or site.com/zkt or total_zkt_count." mutableCopy];
+                GFApplyShortInitialismCapitals(ic, @[@"ZKT", @"QX", @"MY", @"SYNC", @"MS", @"DR"]);
+                BOOL icOk = [ic isEqualToString:@"Send ZKT and QX, not my or sync or ms or dr, not x@zkt.io or site.com/zkt or total_zkt_count."];
+                BOOL c134_2 = hOk && lsOk && icOk;
+                if (c134_2) passed++; else failed++;
+                printf("%s: Cycle 134 Custom Words: long terms held back and spelled locally; short consonant initialisms capitalized safely (%d%d%d)\n",
+                       c134_2 ? "PASS" : "FAIL", hOk, lsOk, icOk);
+
+                NSArray<NSArray<NSString *> *> *likeCases = @[
+                    @[@"I would actually like you to start early.", @"I would actually like you to start early."],
+                    @[@"I'd also like you to check the draft.", @"I'd also like you to check the draft."],
+                    @[@"I actually like the new design.", @"I actually like the new design."],
+                    @[@"People honestly like what you built.", @"People honestly like what you built."],
+                    @[@"So actually like you can just click it.", @"So actually you can just click it."],
+                    @[@"Actually like the whole thing works now.", @"Actually the whole thing works now."],
+                ];
+                BOOL c134_3 = YES;
+                for (NSArray<NSString *> *p in likeCases) {
+                    NSString *got = [[self polishOnDeviceTranscript:p[0]] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                    if (![got isEqualToString:p[1]]) {
+                        c134_3 = NO;
+                        printf("  cycle 134 like failed: '%s' -> '%s' (want '%s')\n", [p[0] UTF8String], [got UTF8String], [p[1] UTF8String]);
+                    }
+                }
+                if (c134_3) passed++; else failed++;
+                printf("%s: Cycle 134 verb 'like' stays after actually/honestly/also while clause-initial filler 'like' is cleaned (%d)\n",
+                       c134_3 ? "PASS" : "FAIL", c134_3);
+            }
         printf("\nSummary: %d passed, %d failed (trailing space verified)\n", passed, failed);
         return failed == 0 ? 0 : 1;
     }
